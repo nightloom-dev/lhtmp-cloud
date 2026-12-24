@@ -20,6 +20,8 @@ result comes to the lead as a wake event.
 main with a merge queue (ruleset): no rebase, the land lock is held only for the push; the PR (CI green on its HEAD)
 goes into the queue, which runs CI on main + the queued PRs and merges them in groups. The task is closed only when
 the PR is merged; out of the queue — a conflict (worker) or a red group CI (the lead), as without the queue.
+In a cloud session of the lead it only asks: the dispatcher on the VPS lands with the same arguments and the PUSHED
+branch; a failure comes as an event.
 """
 import fcntl
 import json
@@ -32,8 +34,8 @@ import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from lhlib import (ROOT, bd_json, bd_run, ci_state, common_dir, contract_paths, find_branch, git, load_profile,  # noqa: E402
-                   meta_of, notify_lead, owners, reap, run, same_change, under, verify_mode)
+from lhlib import (ROOT, bd_json, bd_run, ci_state, cloud_run, common_dir, contract_paths, find_branch, gate, git,  # noqa: E402
+                   load_profile, meta_of, notify_lead, owners, reap, run, same_change, under, verify_mode, worktree_of)
 
 LEAD_CODE_MAX = 20  # lines of code a lead/human branch lands without review
 NOT_CODE = re.compile(r"(^|/)(docs|e2e)/|\.md$")
@@ -149,14 +151,6 @@ def code_lines(base, head):
     return n
 
 
-def worktree_of(branch):
-    """Path of the worktree that has `branch` checked out, or None."""
-    for block in git("worktree", "list", "--porcelain").split("\n\n"):
-        if f"branch refs/heads/{branch}" in block:
-            return block.splitlines()[0][len("worktree "):]
-    return None
-
-
 def rebase_on_main(p, task_id, branch, head):
     """HEAD of `branch` rebased on a fresh origin/main (as is, if main is already in it); dies on a conflict."""
     run(["git", "fetch", "-q", "origin", "main"], timeout=60)
@@ -197,10 +191,28 @@ def queue(argv):
     return 0
 
 
+def ask_dispatcher(r, argv):
+    if r["role"] != "lead":
+        die("сажает диспетчер после approve; тебе — закончить свою часть и ответить")
+    branch = argv[argv.index("--branch") + 1] if "--branch" in argv else ""
+    if branch:
+        run(["git", "fetch", "-q", "origin"], timeout=60)
+        head = git("rev-parse", "-q", "--verify", f"refs/heads/{branch}")
+        if not git("rev-parse", "-q", "--verify", f"origin/{branch}") or (head and head != git("rev-parse", f"origin/{branch}")):
+            die(f"ветка {branch} не запушена как есть здесь: `git push -u origin {branch}` и повтори")
+    code, text = gate(r, "event", {"kind": "land", "text": "", "args": [a for a in argv if a != "--queue"]})
+    if code != 204:
+        die(f"шлюз не принял ({code}): {text.strip()[:300]} — повтори")
+    print(f"land {argv[0]}: передано диспетчеру; сбой придёт событием, успех — закрытая задача. Ждать здесь не нужно.")
+    return 0
+
+
 def main(argv):
     if not argv or argv[0] in ("-h", "--help"):
         print(__doc__)
         return 0
+    if cloud_run() and "--dry-run" not in argv:
+        return ask_dispatcher(cloud_run(), argv)
     if "--queue" in argv:
         return queue(argv)
     task_id, dry = argv[0], "--dry-run" in argv

@@ -9,25 +9,20 @@
 - `create` and `comment` are not blindly retried (that would duplicate): after a failure the wrapper
   checks whether the write landed; after a success it reads the record back. A write that did not land
   exits non-zero with a clear message instead of being lost silently.
+- In a cloud session there is no bd: the same command goes to the gate on the VPS, which runs it.
 """
 import re
-import subprocess
 import sys
 import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from lhlib import TRANSIENT, bd_env, bd_json, load_profile  # noqa: E402
+from lhlib import TRANSIENT, bd_call, bd_env, bd_json, load_profile  # noqa: E402
 
 
-def call(env, args, tries=1):
-    """bd with stdout and stderr kept apart (JSON stays parseable); retry transient errors `tries` times."""
-    for n in range(tries):
-        r = subprocess.run(["bd", *args], env=env, capture_output=True, text=True, errors="replace", timeout=120)
-        if r.returncode == 0 or not TRANSIENT.search(r.stdout + r.stderr) or n == tries - 1:
-            return r.returncode, r.stdout, r.stderr
-        time.sleep(2 * 3 ** n)
+def call(p, args, tries=1):
+    return bd_call(p, args, timeout=120, tries=tries, cwd=None)  # a relative --body-file is the caller's
 
 
 def emit(out, err):
@@ -66,12 +61,11 @@ def landed_comment(p, issue, text, actor):
 
 def main(args):
     p = load_profile()
-    env = bd_env(p)
-    actor = env.get("BEADS_ACTOR", "")
+    actor = bd_env(p).get("BEADS_ACTOR", "")
     cmd = args[0] if args else ""
     if cmd == "create":
         title = positional(args, 1)
-        rc, out, err = call(env, args)
+        rc, out, err = call(p, args)
         if rc != 0 and TRANSIENT.search(out + err) and title:
             for n in range(3):
                 time.sleep(2 * 3 ** n)
@@ -79,7 +73,7 @@ def main(args):
                 if found:
                     print(f"✓ Created issue: {found} — {title} (запись дошла, ответ потерялся в сети)")
                     return 0
-                rc, out, err = call(env, args)
+                rc, out, err = call(p, args)
                 if rc == 0 or not TRANSIENT.search(out + err):
                     break
         emit(out, err)
@@ -93,14 +87,14 @@ def main(args):
         rest = args[2:] if cmd == "comments" and args[1] == "add" else args[1:]
         issue = positional(rest, 0)
         text = positional(rest, rest.index(issue) + 1) if issue else None
-        rc, out, err = call(env, args)
+        rc, out, err = call(p, args)
         if rc != 0 and TRANSIENT.search(out + err) and issue and text:
             for n in range(3):
                 time.sleep(2 * 3 ** n)
                 if landed_comment(p, issue, text, actor):
                     print(f"✓ комментарий в {issue} дошёл (ответ потерялся в сети)")
                     return 0
-                rc, out, err = call(env, args)
+                rc, out, err = call(p, args)
                 if rc == 0 or not TRANSIENT.search(out + err):
                     break
         emit(out, err)
@@ -108,7 +102,7 @@ def main(args):
             print(f"bd: комментарий в {issue} не читается после записи — повтори", file=sys.stderr)
             return 1
         return rc
-    rc, out, err = call(env, args, tries=3)
+    rc, out, err = call(p, args, tries=3)
     emit(out, err)
     return rc
 

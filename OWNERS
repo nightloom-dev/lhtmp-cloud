@@ -4,4 +4,5 @@
 #
 # api   naezo  src/modules/api/ tests/api/
 # web   artem  src/modules/web/ tests/web/
-probe  cloud  src/probe/ tests/probe/ docs/probe/
+stats  naezo  src/modules/stats/ tests/stats/
+text   naezo  src/modules/text/ tests/text/

@@ -1,0 +1,173 @@
+#!/usr/bin/env python3
+"""A cloud session of Claude Code as Longhaul's worker, reviewer or lead. The dispatcher on the VPS starts it and gives
+it one address; bd and the events go through the gate there (docs/CLOUD.md of Longhaul).
+
+  scripts/cloud start '<https://…/gate#token>'   take the run: branch, commit author, the pack of the role. Safe to repeat
+  scripts/cloud hook                             Stop and StopFailure hooks: the event of the run from stdin JSON
+"""
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+from pathlib import Path
+from urllib.parse import urldefrag, urlsplit
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from lhlib import REVOKED, ROOT, cloud_run, gate, git, run  # noqa: E402
+
+RUN = ROOT / ".longhaul" / "tmp" / "run.json"
+PACK = {"worker": "worker", "reviewer": "review", "lead": "lead"}
+NAME = {"worker": "воркер", "reviewer": "ревьюер", "lead": "лид"}
+COMMON = ("- bd — только через `scripts/bd`; `gh pr` и `gh issue` здесь не работают (GraphQL закрыт), `gh run` и "
+          "`gh api repos/…` — работают.\n- «Запуск отозван или просрочен» в ответе — остановись сразу: задачу уже ведёт другой.")
+RULES = {
+    "worker": "- **Работа не сохранена, пока не запушена**: машина исчезнет вместе с сессией. Коммить и пушь (`git push -q -u "
+              "origin HEAD`, после rebase — с `--force-with-lease`) после каждого шага; последнее действие перед отчётом — push.\n"
+              "- Папка — весь репозиторий, отдельной worktree нет; ветка уже выбрана, другую не создавай.",
+    "reviewer": "- Код не правишь и не пушишь; единственный результат — вердикт через `scripts/hydrate verdict`.",
+    "lead": "- Событий не жди: не запускай `hydrate wait` и `scripts/dispatch`. Разобрал всё — закончи ход: на новое событие "
+            "диспетчер откроет новую сессию. Что должно её пережить — в bd, STATE (`hydrate state --set`) или запушенных доках.\n"
+            "- Правки доков и скелета — ветка `lead/<что>` от `origin/main`, push, затем `scripts/land <id> --branch "
+            "lead/<что>`: сажает диспетчер на VPS, о неудаче придёт событие.\n"
+            "- Человек может писать прямо в эту сессию: его слова — решение. Вопрос человеку — сообщением `to:human`, "
+            "и закончи ход; ответа в сессии не жди.\n"
+            "- Воркеров и ревьюеров сабагентами не запускай: задачи раздаёт диспетчер."}
+
+
+def ask(r, path, body=None):
+    """gate() that rides out a short network failure (2 s, 6 s)."""
+    for n in range(3):
+        code, text = gate(r, path, body, timeout=15)
+        if 0 < code < 500 or n == 2:
+            return code, text
+        time.sleep(2 * 3 ** n)
+
+
+def event(r, kind, text="", **extra):
+    session = os.environ.get("CLAUDE_CODE_REMOTE_SESSION_ID", "").replace("cse_", "session_", 1)
+    return ask(r, "event", {"kind": kind, "text": text[:4000], "session": session, **extra})
+
+
+def die(msg):
+    print(f"cloud: {msg}", file=sys.stderr)
+    sys.exit(1)
+
+
+def address(text):
+    """{"gate", "token"} of an address; {} if it is not one: https only (http — for a local gate of the tests)."""
+    url, token = urldefrag(text)
+    u = urlsplit(url)
+    if (u.scheme == "https" or (u.scheme == "http" and u.hostname == "127.0.0.1")) and u.hostname and token:
+        return {"gate": url.rstrip("/"), "token": token}
+    return {}
+
+
+def checkout(branch, role, again):
+    """`branch` as on origin; a new one starts from origin/main. A repeated start keeps the work and the branch."""
+    run(["git", "config", "remote.origin.fetch", "+refs/heads/*:refs/remotes/origin/*"])  # the clone may have one branch
+    deep = ["--unshallow"] if git("rev-parse", "--is-shallow-repository") == "true" else []
+    for n in range(3):
+        rc, out = run(["git", "fetch", "-q", *deep, "origin"], timeout=300)
+        if rc == 0:
+            break
+        time.sleep(2 * 3 ** n)
+    else:
+        die(f"git fetch: {out.strip()[-300:]} — повтори эту же команду")
+    there = git("rev-parse", "-q", "--verify", f"refs/remotes/origin/{branch}")
+    if role == "reviewer" and not there:
+        die(f"ветки {branch} нет на origin — ревьюить нечего, закончи ход")
+    if git("rev-parse", "--abbrev-ref", "HEAD") != branch:
+        here = git("rev-parse", "-q", "--verify", f"refs/heads/{branch}")
+        if here and again:
+            return
+        new = [] if here else ["--no-track", "-b", branch, f"origin/{branch if there else 'main'}"]
+        rc, out = run(["git", "checkout", "-q", *(new or [branch])])
+        if rc != 0:
+            die(f"git checkout {branch}: {out.strip()[-300:]}")
+    if there:
+        run(["git", "merge", "-q", "--ff-only", f"origin/{branch}"])
+
+
+def start(text):
+    if os.environ.get("CLAUDE_CODE_REMOTE") != "true":
+        die("это не облачная сессия: на машине агентов запускает scripts/dispatch")
+    r = address(text.split()[-1] if text.split() else "")
+    if not r:
+        die("нужен адрес из строки «Запуск»: scripts/cloud start 'https://…/gate#…' (в одинарных кавычках, целиком)")
+    code, body = ask(r, "run")
+    if code == 401:
+        die(REVOKED)
+    if code != 200:
+        die(f"шлюз не ответил ({code or body[:200]}) — повтори эту же команду через минуту")
+    r = {**json.loads(body), **r}
+    again = cloud_run().get("token") == r["token"]
+    RUN.parent.mkdir(parents=True, exist_ok=True)
+    RUN.unlink(missing_ok=True)
+    with open(os.open(RUN, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w") as f:
+        json.dump(r, f, ensure_ascii=False)
+    role, author = r["role"], r.get("author") or {}
+    for k, v in (("user.name", author.get("name")), ("user.email", author.get("email")), ("commit.gpgsign", "false")):
+        if v:
+            run(["git", "config", k, v])
+    checkout(r.get("branch") or "main", role, again)
+    event(r, "start")
+    print(f"Роль этой сессии — {NAME[role]}" + (f" задачи {r['task']}, а не лид (строка CLAUDE.md «эта сессия — лид» — "
+                                               "не про тебя)." if role != "lead" else "."))
+    if r.get("events"):
+        print("\n## События, ради которых тебя разбудили\n\n" + "\n\n".join(r["events"]))
+    if r.get("extra"):
+        print(f"\n## Указание диспетчера\n\n{r['extra']}")
+    print(flush=True)
+    rc = subprocess.run([str(ROOT / "scripts" / "hydrate"), PACK[role], *([r["task"]] if role != "lead" else [])],
+                        cwd=ROOT).returncode
+    print(f"\n## Облачная сессия\n\n{RULES[role]}\n{COMMON}")
+    return rc
+
+
+def unsaved():
+    """What would be lost with this VM: uncommitted files, commits no branch of origin has."""
+    files = git("status", "--porcelain").splitlines()
+    commits = git("rev-list", "HEAD", "--not", "--remotes=origin").splitlines()
+    return ", ".join(x for x in (files and f"незакоммиченных файлов: {len(files)}",
+                                 commits and f"незапушенных коммитов: {len(commits)}") if x)
+
+
+def hook():
+    data = json.load(sys.stdin)
+    r, failed = cloud_run(), data.get("hook_event_name") == "StopFailure"
+    said = (data.get("last_assistant_message") or "").strip()
+    if failed:
+        if not r and os.environ.get("CLAUDE_CODE_REMOTE") == "true":  # the account's limit stops the very first request,
+            r = from_prompt(data.get("transcript_path"))  # before `start`: the address is only in the prompt
+        if r:
+            event(r, "fail", f"{data.get('error') or 'unknown'}: {said or data.get('error_details') or ''}")
+    elif r and data.get("background_tasks"):
+        event(r, "beat")  # not the end: the session waits for them
+    elif r:
+        left = unsaved() if r["role"] == "worker" and not data.get("stop_hook_active") else ""
+        if left:
+            print(json.dumps({"decision": "block", "reason": f"Работа не сохранена ({left}), а эта машина исчезнет вместе с "
+                              "сессией. Закоммить нужное, лишнее удали, `git push -q -u origin HEAD`, потом отчёт."},
+                             ensure_ascii=False))
+        else:
+            event(r, "stop", said)
+    return 0
+
+
+def from_prompt(transcript):
+    try:
+        found = re.search(r"https?://[^\s\"'\\#]+/gate#[\w-]+", Path(transcript).read_text(errors="replace"))
+    except (OSError, TypeError):
+        return {}
+    return address(found[0]) if found else {}
+
+
+if __name__ == "__main__":
+    if sys.argv[1:2] == ["start"] and len(sys.argv) == 3:
+        sys.exit(start(sys.argv[2]))
+    if sys.argv[1:] == ["hook"]:
+        sys.exit(hook())
+    print(__doc__)
+    sys.exit(0 if sys.argv[1:2] in ([], ["-h"], ["--help"]) else 2)

@@ -34,9 +34,9 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from lhlib import (ROOT, bd_env, bd_json, bd_run, ci_state, common_dir, diff_lines, dispatcher_running,  # noqa: E402
-                   find_branch, git,
-                   load_profile, meta_of, not_started, owners, project_conf, review_model, run, since_approve, verify_mode)
+from lhlib import (ROOT, bd_env, bd_json, bd_run, ci_state, cloud_run, common_dir, diff_lines, dispatcher_running,  # noqa: E402
+                   find_branch, git, load_profile, meta_of, not_started, owners, project_conf, pulls, review_model, run,
+                   since_approve, verify_mode)
 
 BUDGET = 9500  # chars; Claude Code caps SessionStart context at 10k
 DOCS = ROOT / "docs"
@@ -141,12 +141,23 @@ def main_ci(js):
             if len(rs) >= 2 and all(x.get("conclusion") == "failure" for x in rs[:2])]
 
 
+def open_prs():
+    """Open PRs, a line each: CI of the head and whether it conflicts with main."""
+    def line(pr):
+        ci = {"pass": "зелёный", "pending": "идёт", "none": "нет проверок"}.get(ci_state(pr["head"]["sha"])[0], "красный")
+        rc, js = run(["gh", "api", f"repos/{{owner}}/{{repo}}/pulls/{pr['number']}"], timeout=30)
+        conflict = ", конфликт" if rc == 0 and '"mergeable":false' in js.replace(" ", "") else ""
+        return f"- #{pr['number']} {pr['title'][:70]} — CI {ci}{conflict}"
+    with ThreadPoolExecutor(8) as ex:
+        return list(ex.map(line, pulls("state=open") or []))
+
+
 def status_lines(p, heartbeat=True, seed=True):
     m = p["machine"] or "local"
     _, proc = project_conf()
     wake = ROOT / ".longhaul" / "adapters" / "claude" / "wake.mjs"
-    seeder = None
-    if seed and shutil.which("node") and wake.is_file():
+    seeder, cloud = None, cloud_run()
+    if seed and not cloud and shutil.which("node") and wake.is_file():
         # what the lead sees here is not news for the next `hydrate wait` (it woke on old threads before)
         seeder = subprocess.Popen(["node", str(wake), "--seed"], cwd=ROOT, stdout=subprocess.DEVNULL,
                                   stderr=subprocess.DEVNULL)
@@ -161,8 +172,7 @@ def status_lines(p, heartbeat=True, seed=True):
         f_msgs = ex.submit(bd_json, p, "list", "-t", "message", "--status", "open", "-n", "0")
         f_recent = ex.submit(bd_json, p, "list", "--all", "--sort", "updated", "-n", "40")
         f_tails = ex.submit(bd_json, p, "list", "--label", "review-tail", "--status", "open", "-n", "0")
-        f_prs = ex.submit(run, ["gh", "pr", "list", "--state", "open", "--json",
-                                "number,title,headRefName,statusCheckRollup,mergeable"], ROOT, None, 30)
+        f_prs = ex.submit(open_prs)
         f_main = ex.submit(run, ["gh", "run", "list", "--branch", "main", "-L", "12", "--json",
                                  "databaseId,workflowName,status,conclusion"], ROOT, None, 30)
         f_last = ex.submit(run, ["gh", "run", "list", "-L", "3", "--json", "databaseId,status,conclusion"], ROOT, None, 30)
@@ -173,8 +183,9 @@ def status_lines(p, heartbeat=True, seed=True):
     active = [i for i in mine if i.get("status") in ACTIVE]
     busy = [i for i in active if i.get("status") in ("in_progress", "review")]
     slots = int(p.get("max_workers") or 1)
-    line = f"**Слоты: занято {len(busy)} из {slots}, ready {len(ready)}**"
-    out.append(line + (" — задачи ведёт диспетчер (`scripts/dispatch status`)" if dispatcher_running() else
+    line = f"**Слоты: занято {len(busy)}" + ("" if cloud else f" из {slots}") + f", ready {len(ready)}**"
+    out.append(line + (" — задачи ведёт диспетчер на VPS" if cloud else
+                       " — задачи ведёт диспетчер (`scripts/dispatch status`)" if dispatcher_running() else
                        "\n⚠ **диспетчер не запущен** — запусти `scripts/dispatch` фоном (Bash `run_in_background`) или "
                        "попроси человека в терминале; своих worker/reviewer на задачи не запускай"))
     held = [i for i in mine if i.get("status") in ACTIVE + ("open",) and str((i.get("metadata") or {}).get("dispatch")) == "0"]
@@ -265,18 +276,8 @@ def status_lines(p, heartbeat=True, seed=True):
         old = [t for t in tails if hours_since(t.get("created_at")) > 24]
         out.append(f"**Хвосты ревью открыто {len(tails)}** (старше 24 ч: {len(old)}) — разобрать до закрытия вехи")
 
-    rc, js = f_prs.result()
-    if rc == 0 and js.strip().startswith("["):
-        prs = json.loads(js)
-        if prs:
-            out.append("**Открытые PR:**")
-            for pr in prs:
-                checks = pr.get("statusCheckRollup") or []
-                states = {(c.get("conclusion") or c.get("status") or "").upper() for c in checks}
-                ci = "нет проверок" if not checks else "красный" if states & {"FAILURE", "ERROR", "CANCELLED", "TIMED_OUT"} \
-                    else "идёт" if states - {"SUCCESS", "SKIPPED", "NEUTRAL"} else "зелёный"
-                conflict = ", конфликт" if pr.get("mergeable") == "CONFLICTING" else ""
-                out.append(f"- #{pr['number']} {pr['title'][:70]} — CI {ci}{conflict}")
+    if f_prs.result():
+        out += ["**Открытые PR:**", *f_prs.result()]
     rc, js = f_last.result()
     last_runs = json.loads(js) if rc == 0 and js.strip().startswith("[") else []
     done = [r for r in last_runs if r.get("status") == "completed"]
@@ -397,18 +398,17 @@ def sync(p, dry=False):
     m = p["machine"] or "local"
     out, closed = [], set()
     mine, err = bd_json(p, "list", "--label", f"machine:{m}", "-n", "0")
-    rc, js = run(["gh", "pr", "list", "--state", "merged", "--limit", "60", "--json", "number,title,url"], timeout=30)
-    if not err and rc == 0 and js.strip().startswith("["):
+    if not err:
         open_ids = {i["id"]: i for i in mine or []}
-        for pr in json.loads(js):
+        for pr in pulls("state=closed") or []:
             mm = re.match(rf"({ID_RE}):\s*(.*)", pr["title"])
-            if mm and mm.group(1) in open_ids:
+            if mm and pr.get("merged_at") and mm.group(1) in open_ids:
                 tid = mm.group(1)
                 closed.add(tid)
                 if dry:
                     out.append(f"- закрою {tid} (PR #{pr['number']} смержен)")
                     continue
-                bd_run(p, ["update", tid, "--set-metadata", f"pr={pr['url']}"], timeout=30)
+                bd_run(p, ["update", tid, "--set-metadata", f"pr={pr['html_url']}"], timeout=30)
                 r, o = bd_run(p, ["close", tid, "--reason", f"PR #{pr['number']} смержен: {mm.group(2)[:200]}"], timeout=30)
                 out.append(f"- закрыта {tid} (PR #{pr['number']} смержен)" if r == 0 else f"- {tid}: не закрылась: {o.strip()[-120:]}")
     # reclaim takes back stale `in_progress` only; approved work left in_progress (verdict in metadata only)
@@ -457,7 +457,9 @@ def lead():
     sections = [
         ("Пакет лида", [f"Проект {ROOT.name}, машина `{m}`, {NOW}. Ты — лид: протокол в `.longhaul/prompts/lead.md`, "
                         "правила — AGENTS.md (уже в контексте). Полный пакет без обрезки: `.longhaul/tmp/pack-lead.md`; "
-                        "свежая сводка в любой момент — `scripts/hydrate status`."], 1),
+                        "свежая сводка в любой момент — `scripts/hydrate status`."
+                        + (" Сессия облачная: событий не жди — закончи ход, диспетчер разбудит новой сессией; сажает он же "
+                           "(`scripts/land`)." if cloud_run() else "")], 1),
         ("Сверка (авто)", synced or ["- нечего: смерженные PR закрыты, протухших claim нет"], 2),
         (f"STATE ({src})", (state or "—").splitlines(), 999),
         ("Сейчас", status_lines(p), 10),
@@ -804,6 +806,9 @@ def review_model_cmd(task_id):
 # ---------- maintenance ----------
 
 def wait(args):
+    if cloud_run():
+        print("Облачная сессия: событий здесь не ждут. Закончи ход — на новое событие диспетчер откроет новую сессию лида.")
+        return 0
     js = ROOT / ".longhaul" / "adapters" / "claude" / "wake.mjs"
     os.execvp("node", ["node", str(js), "--wait", *(args[:1] or ["3600"])])
 
@@ -814,10 +819,7 @@ def gc(dry):
     branch (no commits yet) is never touched while a worktree has it checked out."""
     p = load_profile()
     run(["git", "fetch", "-q", "--prune", "origin"], timeout=60)
-    rc, js = run(["gh", "pr", "list", "--state", "merged", "--limit", "500", "--json", "headRefName,headRefOid"],
-                 timeout=60)
-    merged = {(x["headRefName"], x["headRefOid"]) for x in json.loads(js)} if rc == 0 and js.strip().startswith("[") \
-        else set()
+    merged = {(x["head"]["ref"], x["head"]["sha"]) for x in pulls("state=closed", 500) or [] if x.get("merged_at")}
     main_wt = str(Path(git("rev-parse", "--path-format=absolute", "--git-common-dir")).parent)
     wts, cur = {}, {}
     for line in git("worktree", "list", "--porcelain").splitlines() + [""]:

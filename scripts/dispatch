@@ -19,24 +19,36 @@ Slots = max_workers of machine.toml (workers + reviewers). Settings: [dispatch] 
 `machine:<this>` and `module:<m>`, not decision; it keeps its own (metadata dispatch=1) and leaves the rest to
 the lead (dispatch=0 on an open task: the lead keeps it). A bd error postpones the decision to the next pass.
 Runs: .longhaul/tmp/dispatch/<id>.<role>.<n>.json (claude JSON with usage → `longhaul stats`).
+
+[cloud] in machine.toml (docs/CLOUD.md of Longhaul): the same cycle on the VPS, but a run is a cloud session started by a
+claude.ai routine ($LONGHAUL_ROUTINES); it lives while the gate writes its events. The lead is a cloud session too:
+its events pile up in lead.md and wake a new one when the last has ended.
 """
 import fcntl
+import hashlib
+import http.client
 import importlib.machinery
 import json
 import os
 import re
+import secrets
+import shutil
 import signal
+import socket
 import subprocess
 import sys
 import time
+import urllib.error
+import urllib.request
 import uuid
+from collections import Counter
 from datetime import datetime, timedelta
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from lhlib import (ROOT, bd_json, bd_run, board_post, ci_state, common_dir, git, load_profile, meta_of,  # noqa: E402
-                   notify_lead, reap, run, same_change, verify_mode)
+from lhlib import (ROOT, bd_json, bd_run, board_post, ci_state, common_dir, find_branch, git, load_profile,  # noqa: E402
+                   meta_of, notify_lead, project_db, reap, run, same_change, verify_mode, worktree_of)
 
 DIR = ROOT / ".longhaul" / "tmp" / "dispatch"
 STATE = DIR / "state.json"
@@ -70,7 +82,9 @@ def load():
 
 def save(st):
     DIR.mkdir(parents=True, exist_ok=True)
-    STATE.write_text(json.dumps(st, indent=1, ensure_ascii=False))
+    tmp = STATE.with_suffix(".tmp")  # never half a file: a lost state starts every run again
+    tmp.write_text(json.dumps(st, indent=1, ensure_ascii=False))
+    tmp.replace(STATE)
 
 
 def tell(st, key, text):
@@ -103,10 +117,17 @@ def born(pid):
         return ""
 
 
-def alive(tid, job):
+def alive(p, tid, job):
+    if job.get("run"):
+        return not job.get("timeout") and outcome(p, job) is None
     proc = PROCS.get(tid)
     if proc:
         return proc.poll() is None
+    try:
+        if os.waitpid(job["pid"], os.WNOHANG)[0]:  # our child from before a restart of ourselves (execve)
+            return False
+    except OSError:
+        pass
     if job.get("born") and job["born"] != born(job["pid"]):
         return False
     try:
@@ -144,9 +165,9 @@ def resets_at(text, now):
     return int(at.timestamp()) if at < ref + timedelta(days=8) else 0
 
 
-def pause(job, why):
+def pause(why, said_at):
     """The account cannot run agents: none start until the reset; the lead hears about it once."""
-    at = resets_at(why, Path(job["out"]).stat().st_mtime)
+    at = resets_at(why, said_at)
     known = limited()
     until = at + 60 if at else int(time.time()) + LIMIT_RETRY
     LIMIT.write_text(json.dumps({"until": until, "why": why}, ensure_ascii=False))
@@ -159,13 +180,29 @@ def pause(job, why):
         log(f"→ лиду: {text}")
 
 
-def start(p, st, tid, role, wt, extra="", prev=None):
-    """Start a headless run of `role` for a task in its worktree. `prev` — a waiting job (role `wait`): its session goes on."""
+def probing():
+    """The run started after the reset is a probe: the rest wait until it lives (tick)."""
+    if limited():
+        LIMIT.write_text(json.dumps(dict(limited(), probe=int(time.time())), ensure_ascii=False))
+
+
+def hold(st, tid, role, wt, extra, prev, why, model=""):
+    """The run waits (role `wait`): fill() tries it on every pass."""
+    st["jobs"][tid] = dict(prev, role="wait", next=role, wt=str(wt), extra=extra, why=why, model=model,
+                           started=int(prev.get("started") or time.time()))
+    if prev.get("why") != why:
+        log(f"{tid}: {role} ждёт {why}")
+    save(st)
+
+
+def start(p, st, tid, role, wt, extra="", prev=None, args=()):
+    """Start a run of `role` for a task in its worktree. `prev` — a waiting job (role `wait`): its session goes on.
+    `args` — of the lead's `scripts/land`."""
     prev = prev or {}
     if role in LLM and not may_start():
-        st["jobs"][tid] = dict(prev, role="wait", next=role, wt=str(wt), extra=extra, started=int(time.time()))
-        log(f"{tid}: {role} ждёт лимита")
-        return save(st)
+        return hold(st, tid, role, wt, extra, prev, "лимита")
+    if role in LLM and "cloud" in p:
+        return start_cloud(p, st, tid, role, wt, extra, prev)
     t = task(p, tid)
     n = st["runs"].get(f"{tid}.{role}", 0) + 1
     st["runs"][f"{tid}.{role}"] = n
@@ -173,11 +210,10 @@ def start(p, st, tid, role, wt, extra="", prev=None):
     out = DIR / f"{tid}.{role}.{n}.{'log' if role == 'land' else 'json'}"
     d = p["dispatch"]
     if role == "land":
-        cmd = [str(ROOT / "scripts" / "land"), tid]
+        cmd = [str(ROOT / "scripts" / "land"), tid, *args]
     else:
-        model = next((l[6:] for l in t.get("labels") or [] if re.match(r"model:\w", l)), p["models"]["worker"])
+        model = model_for(p, t, tid, role, wt)
         if role == "reviewer":
-            model = (run([str(ROOT / "scripts" / "hydrate"), "review-model", tid], cwd=wt)[1].split() or ["opus"])[0]
             prompt = (f"Ревью задачи {tid}. Первая команда: `scripts/hydrate review {tid}` — протокол, карточка и дифф. "
                       "Вердикт запиши `scripts/hydrate verdict`; ответ — 1–3 строки.")
         else:
@@ -201,11 +237,18 @@ def start(p, st, tid, role, wt, extra="", prev=None):
                        "rejects": int(meta_of(t).get("review_rejects") or 0), "born": born(proc.pid)}
     if role in LLM:
         st["jobs"][tid].update(session=session, extra=extra, resumes=prev.get("resumes", 0))
-        if limited():
-            LIMIT.write_text(json.dumps(dict(limited(), probe=int(time.time())), ensure_ascii=False))
+        probing()
+    else:
+        st["jobs"][tid]["args"] = list(args)
     log(f"{tid}: {role} #{n} " + ("продолжает прерванный запуск" if prev.get("session") else "запущен")
         + (f" ({extra.strip()[:60]})" if extra else ""))
     save(st)
+
+
+def model_for(p, t, tid, role, wt):
+    if role == "reviewer":
+        return (run([str(ROOT / "scripts" / "hydrate"), "review-model", tid], cwd=wt)[1].split() or ["opus"])[0]
+    return next((l[6:] for l in t.get("labels") or [] if re.match(r"model:\w", l)), p["models"]["worker"])
 
 
 def result(job):
@@ -239,21 +282,24 @@ def cut_short(p, st, tid, job):
     res = result(job)
     # only an error result: a report may mention a limit in passing
     why = (res.get("result") or "").strip()[:300] if res.get("is_error") else ""
-    if ACCOUNT.search(why):
-        pause(job, why)
-    elif res or job.get("timeout") or not job.get("session") or job.get("resumes", 0) >= RESUMES:
+    limit = ACCOUNT.search(why) or res.get("error") in ACCOUNT_ERRORS
+    cut = not res or (job.get("run") and why)  # in the cloud what is pushed may be half of the work: an API error cuts too
+    if limit:
+        pause(why, Path(job["out"]).stat().st_mtime)
+    elif not cut or job.get("timeout") or not (job.get("session") or job.get("run")) or job.get("resumes", 0) >= RESUMES:
         return False
     if job["role"] == "reviewer" and verdict_in(meta_of(task(p, tid)), job):
         return False
     key = f"{tid}.{job['role']}"
     st.setdefault("void", {})[key] = st.get("void", {}).get(key, 0) + 1
     err = Path(job["out"]).with_suffix(".err")
-    lost = err.is_file() and "No conversation found" in err.read_text(errors="replace")
+    lost = job.get("run") or (err.is_file() and "No conversation found" in err.read_text(errors="replace"))
     st["jobs"][tid] = {"role": "wait", "next": job["role"], "wt": job["wt"], "started": int(time.time()),
-                       "session": "" if lost else job.get("session", ""), "resumes": job.get("resumes", 0) + (not res),
-                       "extra": job.get("extra") or ("Продолжи: работа в этой worktree уже начата." if lost else "")}
-    log(f"{tid}: {job['role']} прерван" + (f" («{why}»)" if res else "")
-        + (" — сессии нет, начну заново" if lost else " — продолжу ту же сессию"))
+                       "session": "" if lost else job.get("session", ""), "resumes": job.get("resumes", 0) + (not limit),
+                       "extra": job.get("extra") or (f"Продолжи: работа в этой {'ветке' if job.get('run') else 'worktree'} уже "
+                                                     "начата." if lost else "")}
+    log(f"{tid}: {job['role']} " + ("прерван" + (f" («{why}»)" if res else "") if res or not job.get("run") else "потерян: "
+        "сессия не началась или молчит") + (" — сессии нет, начну заново" if lost else " — продолжу ту же сессию"))
     return True
 
 
@@ -261,6 +307,8 @@ def after_worker(p, st, tid, job):
     t = task(p, tid)
     deps, err = bd_json(p, "dep", "list", tid)  # the worker's decision blocks its task (`--deps blocks:<id>`)
     if not t or err:
+        return LATER
+    if "cloud" in p and not pull(job["wt"]):
         return LATER
     meta = meta_of(t)
     wt, branch = job["wt"], meta.get("branch")
@@ -273,14 +321,15 @@ def after_worker(p, st, tid, job):
             return start(p, st, tid, "worker", wt, "Прошлый запуск не оставил коммита — доведи задачу до коммита.")
         return hand_off(p, st, tid, "nocommit", f"воркер {tid} дважды без коммита — «{said(job)}»")
     fast = verify_mode(p) == "ci"
-    rc, out = run([str(Path(wt) / "scripts" / "verify"), *(["--fast"] if fast else [])], cwd=wt, timeout=3600)
+    rc, out = (0, "") if "cloud" in p else \
+        run([str(Path(wt) / "scripts" / "verify"), *(["--fast"] if fast else [])], cwd=wt, timeout=3600)
     if rc != 0:
         tail = "\n".join(out.strip().splitlines()[-12:])
         if tries(st, tid, "worker") < 3:
             return start(p, st, tid, "worker", wt, f"verify красный — почини:\n{tail}\n")
         return hand_off(p, st, tid, "verify", f"{tid}: verify красный после 3 запусков воркера:\n{tail}")
     head = git("-C", wt, "rev-parse", "HEAD")
-    if fast:
+    if fast and "cloud" not in p:  # a cloud worker has run verify and pushed itself
         rc, out = run(["git", "-C", wt, "push", "-q", "--force-with-lease", "-u", "origin", f"HEAD:{branch}"], timeout=180)
         if rc != 0:
             return hand_off(p, st, tid, "push", f"{tid}: git push ветки {branch} не прошёл: {out.strip()[-200:]}")
@@ -338,7 +387,7 @@ def after_land(p, st, tid, job):
         # the branch moved after the approve (the lead's rebase): nobody pushed it — verify, push, CI, reviewer
         return after_worker(p, st, tid, dict(job, wt=str(wt)))
     if "отстала от main" in out and st["runs"].get(f"{tid}.land", 0) < 3:
-        return start(p, st, tid, "land", ROOT)
+        return start(p, st, tid, "land", ROOT, args=job.get("args") or [])
     if "конфликтует" in out and wt.is_dir() and tries(st, tid, "worker") < 4:
         return start(p, st, tid, "worker", wt, "PR конфликтует с main: `git fetch origin main && git rebase "
                      "origin/main`, разреши конфликты, verify, коммит.")
@@ -393,6 +442,7 @@ def fill(p, st):
                 bd_run(p, ["update", tid, "--status", "in_progress", "--assignee", actor], tries=1)
             start(p, st, tid, j["next"], j["wt"], j["extra"], j)
             free -= 1
+    stuck = lambda: any(j["role"] == "wait" for j in st["jobs"].values())  # no new tasks while a run waits  # noqa: E731
     own = [i for i in mine if meta_of(i).get("dispatch") in ("1", 1) and i["id"] not in st["jobs"] and i["id"] not in off]
     lead = {i["id"] for i in mine if meta_of(i).get("dispatch") in ("0", 0)}
     # an interrupted cycle first (dispatcher restart): approved → land, review → reviewer, in_progress → worker;
@@ -402,7 +452,7 @@ def fill(p, st):
             i["status"] = "approved"
     for status, role in (("approved", "land"), ("review", "reviewer"), ("in_progress", "worker")):
         for t in [i for i in own if i.get("status") == status]:
-            if role in LLM and (free <= 0 or not may_start()):
+            if role in LLM and (free <= 0 or not may_start() or stuck()):
                 return
             if role == "worker":  # a blocker (`blocked-by`) still open: the worker would only stop again
                 deps, err = bd_json(p, "dep", "list", t["id"])
@@ -419,7 +469,7 @@ def fill(p, st):
              and t["id"] not in lead and t["id"] not in st["jobs"]]
     ready.sort(key=lambda i: (i.get("priority", 2), -(i.get("dependent_count") or 0)))
     for t in ready:
-        if free <= 0 or not may_start():
+        if free <= 0 or not may_start() or stuck():
             break
         if "review-tail" in (t.get("labels") or []):  # the tail edits code of its task: wait until that one lands
             deps, err = bd_json(p, "dep", "list", t["id"])
@@ -450,25 +500,28 @@ def tick(p, st, last_status):
             after_ci(p, st, tid, job)
         if job["role"] in ("ci", "wait"):
             continue
-        if not job.get("ended") and alive(tid, job):
+        if not job.get("ended") and alive(p, tid, job):
             limit = int(p["dispatch"].get(f"{job['role']}_timeout") or 7200)
             if time.time() - job["started"] > limit:
                 log(f"{tid}: {job['role']} дольше {limit} с — останавливаю")
                 job["timeout"] = True
                 try:
-                    os.killpg(job["pid"], signal.SIGTERM)
+                    if not job.get("run"):  # a cloud one: finish() takes its pass back
+                        os.killpg(job["pid"], signal.SIGTERM)
                 except OSError:
                     pass
             continue
         PROCS.pop(tid, None)
         st["jobs"].pop(tid)
+        if job.get("run") and not job.get("ended"):
+            finish(p, job)
         n = reap(job["wt"]) if job["role"] in LLM else 0  # what the agent left running (dev server, browsers)
         if n:
             log(f"{tid}: остановил процессов, оставленных {job['role']} в {Path(job['wt']).name}: {n}")
         res = result(job) if job["role"] in LLM else {}
         if not job.get("ended"):
             log(f"{tid}: {job['role']} завершён" + (f" (ходов {res.get('num_turns', '?')}, "
-                                                     f"${res.get('total_cost_usd') or 0:.2f})" if res else ""))
+                                                     f"${res.get('total_cost_usd') or 0:.2f})" if "num_turns" in res else ""))
         if job["role"] in LLM and not job.get("ended") and cut_short(p, st, tid, job):
             save(st)
             continue
@@ -480,11 +533,15 @@ def tick(p, st, last_status):
     if time.time() - last_status > 600:  # heartbeat of running tasks, escalations, merged PRs → closed
         hydrate.sync(p)
         hydrate.status_lines(p, heartbeat=True, seed=False)
+        if "cloud" in p:
+            sweep(p)
         last_status = time.time()
     if limited().get("probe") and time.time() - limited()["probe"] > LIMIT_PROBE:  # its limit error would be here by now
         LIMIT.unlink(missing_ok=True)
         log("лимит снят — запускаю агентов дальше")
     fill(p, st)
+    if "cloud" in p:
+        lead(p, st)
     save(st)
     report(p, st)
     return last_status
@@ -496,8 +553,324 @@ def report(p, st, gone=False):
     wait = "ждёт лимита" if limited() else "ждёт слота"  # the board shows an unknown role as is
     board_post(p, {"kind": "dispatch", "gone": gone, "slots": int(p.get("max_workers") or 1),
                    "jobs": [{"task": tid, "role": wait if j["role"] == "wait" else j["role"],
-                             "model": j.get("model", ""), "age": int(t - j["started"])}
+                             "model": j.get("model", ""), "age": int(t - j["started"]), "url": j.get("url", "")}
                             for tid, j in st["jobs"].items()]})
+    if "cloud" in p and not gone:  # the lead's session reports nothing itself
+        r = max(st.get("leads", []), key=lambda r: r.get("at", r["started"]), default=None)
+        live = r and outcome(p, r) is None
+        board_post(p, {"kind": "lead", "gone": False, "channel": False, "waiting": not live, "url": r["url"] if r else "",
+                       "idle": int(t - r.get("at", r["started"])) if live else None})
+
+
+# ---------- cloud: a run is a session of Claude Code started by a claude.ai routine ----------
+
+API = os.environ.get("LONGHAUL_API") or "https://api.anthropic.com"
+SECRET = os.environ.pop("LONGHAUL_ROUTINES", "")  # not for the children: land, gh, git
+try:
+    ROUTINES = {m: [{"id": r["id"], "token": r["token"]} for r in rs] for m, rs in json.loads(SECRET or "{}").items()}
+except (ValueError, KeyError, TypeError, AttributeError):
+    ROUTINES = {}
+FIRES, FIRES_ALL = 30, 100  # an hour: per routine, per account
+START_WAIT, SILENT = 600, 1200  # s without `start`, without any event: the run is lost
+TTL = {"worker": 6 * 3600, "reviewer": 6 * 3600, "lead": 72 * 3600}  # of a pass; the lead's: people go on in its session
+ACCOUNT_ERRORS = ("rate_limit", "billing_error", "authentication_failed", "account_on_hold", "oauth_org_not_allowed")
+LEAD = DIR / "lead.md"  # events for the lead that no session has got yet
+CUT = "(прошлая сессия лида с этими событиями прервалась — часть могла быть сделана)\n\n"
+AUTHOR = {}
+
+
+def cloud_error(p):
+    """Why the cloud mode cannot run here, "" if it can."""
+    c = p["cloud"]
+    if verify_mode(p) != "ci":
+        return ('нужен verify = "ci": в облаке воркер гоняет только быструю проверку, полную — CI, а на этой машине её '
+                'гонять некому. Сейчас verify = "local" (machine.toml или [process] в .longhaul/verify.toml)')
+    if not re.match(r"https://|http://127\.0\.0\.1[:/]", str(c.get("gate") or "")):
+        return "нет gate = \"https://<домен>/gate\""
+    if not os.access(c.get("runs") or "", os.W_OK | os.X_OK):
+        return f"нет каталога запусков runs = {c.get('runs')} или в него нельзя писать (группа longhaul-runs)"
+    lacks = [t for t in ("bd", "gh", "node") if not shutil.which(t)]
+    if lacks:
+        return f"не установлено: {', '.join(lacks)}"
+    if not any(ROUTINES.values()):
+        return 'нет задач claude.ai: LONGHAUL_ROUTINES={"sonnet": [{"id": "trig_…", "token": "…"}], "opus": […]}'
+    return ""
+
+
+def refresh():
+    """main of the clone follows origin; True — the dispatcher's own scripts have changed."""
+    was = git("rev-parse", "HEAD")
+    if git("rev-parse", "--abbrev-ref", "HEAD") != "main" or run(["git", "fetch", "-q", "origin", "main"], timeout=120)[0] != 0:
+        return False
+    rc, out = run(["git", "merge", "-q", "--ff-only", "origin/main"])
+    if rc != 0:
+        log(f"main не подтянулся: {out.strip()[-200:]}")
+    return bool(git("diff", "--name-only", was, "HEAD", "--", "scripts/dispatch", "scripts/lhlib.py", "scripts/hydrate"))
+
+
+def pull(wt=None, branch=""):
+    """The branch here (and its worktree) as on origin: cloud sessions push it, nobody commits here. False: no answer."""
+    branch = branch or git("-C", str(wt), "rev-parse", "--abbrev-ref", "HEAD")
+    if run(["git", "fetch", "-q", "--prune", "origin"], timeout=120)[0] != 0:
+        return False
+    if git("rev-parse", "-q", "--verify", f"refs/remotes/origin/{branch}"):
+        wt = wt or worktree_of(branch)
+        run(["git", "-C", str(wt), "reset", "-q", "--hard", f"origin/{branch}"] if wt else
+            ["git", "branch", "-q", "-f", "--no-track", branch, f"origin/{branch}"])
+    return True
+
+
+def author():
+    """Author of the agents' commits: the GitHub user of this dispatcher; {} if gh did not answer."""
+    if not AUTHOR:
+        rc, out = run(["gh", "api", "user"], timeout=30)
+        try:
+            u = json.loads(out)
+            AUTHOR.update(name=u["login"], email=f"{u['id']}+{u['login']}@users.noreply.github.com")
+        except (ValueError, KeyError, TypeError):
+            log(f"gh api user: {out.strip()[-200:]}")
+    return AUTHOR
+
+
+def grant(p, role, **fields):
+    """A pass for one run: (its file name, token). The token goes only into the prompt; the disk keeps its hash."""
+    token, now = secrets.token_urlsafe(32), int(time.time())
+    h = hashlib.sha256(token.encode()).hexdigest()[:40]
+    data = {"project": project_db(), "machine": p["machine"], "role": role, "task": "", "branch": "main", "n": 1,
+            "extra": "", "events": [], "author": author(), "created": now, "expires": now + TTL[role], **fields}
+    f = Path(p["cloud"]["runs"]) / f"{h}.json"
+    tmp = f.with_suffix(".tmp")
+    with open(tmp, "w") as fh:
+        os.fchmod(fh.fileno(), 0o640)
+        json.dump(data, fh, ensure_ascii=False)
+    tmp.replace(f)
+    return h, token
+
+
+def revoke(p, h):
+    (Path(p["cloud"]["runs"]) / f"{h}.json").unlink(missing_ok=True)
+
+
+def sweep(p):
+    for f in Path(p["cloud"]["runs"]).glob("*"):
+        try:
+            if time.time() - f.stat().st_mtime > 7 * 86400:
+                f.unlink()
+        except OSError:
+            pass
+
+
+def events(p, h):
+    """What the gate has written about a run."""
+    out = []
+    try:
+        for line in (Path(p["cloud"]["runs"]) / f"{h}.log").read_text(errors="replace").splitlines():
+            try:
+                out.append(json.loads(line))
+            except ValueError:  # the last line is being written
+                pass
+    except OSError:
+        pass
+    return out
+
+
+def outcome(p, job):
+    """How a cloud run ended: its `stop` or `fail` event, {"kind": "lost"} — silent for too long; None — it goes on."""
+    ev = events(p, job["run"])
+    if ev:
+        job["at"] = ev[-1]["at"]
+        if not job.get("url") and ev[-1].get("session"):  # the answer of /fire was lost
+            job["url"] = f"https://claude.ai/code/{ev[-1]['session']}"
+        if ev[-1]["kind"] in ("stop", "fail"):
+            return ev[-1]
+    quiet = time.time() - (ev[-1]["at"] if ev else job["started"])
+    return {"kind": "lost"} if quiet > (SILENT if ev else START_WAIT) else None
+
+
+def finish(p, job):
+    """A cloud run has ended: its result as `claude -p` leaves it (no file — a lost run), no pass any more."""
+    end = {} if job.get("timeout") else outcome(p, job) or {}
+    if end.get("kind") in ("stop", "fail"):
+        text = end.get("text") or ""
+        error, _, why = text.partition(": ") if end["kind"] == "fail" else ("", "", text)
+        Path(job["out"]).write_text(json.dumps({"is_error": end["kind"] == "fail", "error": error, "result": why or error},
+                                               ensure_ascii=False))
+        os.utime(job["out"], (end["at"], end["at"]))  # «resets 3pm» counts from here
+    revoke(p, job["run"])
+
+
+def routines(st, model):
+    """Routines that can take a run now, the least used in the last hour first: of the model's family («opus» for
+    `claude-opus-…`); no working one there — any."""
+    now = time.time()
+    st["fires"] = [f for f in st.get("fires", []) if now - f[0] < 3600]
+    used = Counter(rid for _, rid in st["fires"])
+    shut = {rid: broken for rid, (until, broken) in st.get("shut", {}).items() if until > now}
+    works = {m: [r for r in rs if not shut.get(r["id"])] for m, rs in ROUTINES.items()}
+    mine = next((rs for m, rs in works.items() if m in model and rs), None) or sum(works.values(), [])
+    if len(st["fires"]) >= FIRES_ALL:
+        return []
+    return sorted((r for r in mine if r["id"] not in shut and used[r["id"]] < FIRES), key=lambda r: used[r["id"]])
+
+
+def fire(p, st, model, token):
+    """Start a session: {"session", "url", "model"}; {} — the answer is lost, the session may have started (wait for its `start`);
+    None — no routine took the run."""
+    text = json.dumps({"text": f"Запуск: {p['cloud']['gate'].rstrip('/')}#{token}"}).encode()
+    for r in routines(st, model):
+        req = urllib.request.Request(f"{API}/v1/claude_code/routines/{r['id']}/fire", text, {
+            "Authorization": f"Bearer {r['token']}", "anthropic-version": "2023-06-01", "Content-Type": "application/json",
+            "User-Agent": "longhaul"})
+        code, why, after = 0, "", ""
+        try:
+            with urllib.request.urlopen(req, timeout=60) as resp:
+                a = json.loads(resp.read())
+            st["fires"].append([int(time.time()), r["id"]])
+            runs_on = next(m for m, rs in ROUTINES.items() if r in rs)
+            if runs_on not in model:
+                log(f"для модели {model} нет рабочей задачи claude.ai — запуск на {runs_on}")
+            return {"session": a.get("claude_code_session_id") or "", "url": a.get("claude_code_session_url") or "",
+                    "model": runs_on}
+        except urllib.error.HTTPError as e:
+            code, after = e.code, e.headers.get("Retry-After") or ""
+            why = e.read().decode(errors="replace")
+            try:
+                why = json.loads(why)["error"]["message"]
+            except (ValueError, KeyError, TypeError):
+                pass
+        except (OSError, http.client.HTTPException, ValueError) as e:
+            why = str(e)
+            if isinstance(getattr(e, "reason", e), (ConnectionRefusedError, socket.gaierror)):
+                code = 503  # nothing was sent
+        why = why.strip()[:200]
+        if code in (0, 500, 502, 504):
+            st["fires"].append([int(time.time()), r["id"]])
+            log(f"/fire {r['id']}: ответ потерялся ({code or why}) — жду начала сессии")
+            return {}
+        broken = code not in (429, 503, 529)
+        until = int(time.time()) + (3600 if broken else int(after) if after.isdigit() else 600 if code == 429 else 60)
+        st.setdefault("shut", {}).update({x["id"]: [until, broken] for x in (
+            sum(ROUTINES.values(), []) if code == 429 and "account" in why and "routine" not in why else [r])})
+        if broken:
+            tell(st, f"routine:{r['id']}:{code}", f"задача claude.ai {r['id']} не принимает запуски ({code}: {why}). Проверь её "
+                 "и LONGHAUL_ROUTINES, потом перезапусти диспетчер; сам попробую через час")
+        else:
+            log(f"/fire {r['id']}: {code} ({why}) — не раньше {time.strftime('%H:%M:%S', time.localtime(until))}")
+    return None
+
+
+def start_cloud(p, st, tid, role, wt, extra, prev):
+    if not routines(st, prev.get("model") or ""):
+        return hold(st, tid, role, wt, extra, prev, "свободной задачи claude.ai", prev.get("model") or "")
+    if not pull(wt) or not author():
+        return hold(st, tid, role, wt, extra, prev, "ответа GitHub")
+    t = task(p, tid)
+    model, key = model_for(p, t, tid, role, wt), f"{tid}.{role}"
+    n = st["runs"].get(key, 0) + 1
+    h, token = grant(p, role, task=tid, branch=git("-C", str(wt), "rev-parse", "--abbrev-ref", "HEAD"), model=model, n=n,
+                     extra=extra.strip() if role == "worker" else "")
+    job = {"role": role, "run": h, "started": int(time.time()), "wt": str(wt), "out": str(DIR / f"{key}.{n}.json"),
+           "model": model, "head": git("-C", str(wt), "rev-parse", "HEAD"), "url": "",
+           "rejects": int(meta_of(t).get("review_rejects") or 0), "extra": extra, "resumes": prev.get("resumes", 0)}
+    st["runs"][key], st["jobs"][tid] = n, job
+    save(st)  # before the request: a restart in the middle waits for this run, not starts another
+    got = fire(p, st, model, token)
+    if got is None:
+        revoke(p, h)
+        st["runs"][key] = n - 1
+        return hold(st, tid, role, wt, extra, prev, "свободной задачи claude.ai", model)
+    job.update(got)
+    probing()
+    log(f"{tid}: {role} #{n} запущен: {job['url'] or 'ссылка будет с первым событием'}"
+        + (f" ({extra.strip()[:60]})" if extra else ""))
+    save(st)
+
+
+def lead(p, st):
+    """The lead's sessions: their `land` requests, how they ended; new events → one new session, when none is at work."""
+    now, leads, busy = time.time(), st.setdefault("leads", []), False
+    leads[:] = [r for r in leads if now - r["started"] < TTL["lead"]]
+    for r in list(leads):
+        ev, end = events(p, r["run"]), outcome(p, r)
+        new, r["seen"] = ev[r["seen"]:], len(ev)
+        for e in new:
+            if e["kind"] == "land":
+                land_asked(p, st, e.get("args") or [])
+        if end is None:
+            busy = True
+        elif not r.get("done"):  # after that a person may still go on in this session: its pass stays
+            r["done"] = True
+            error, _, why = (end.get("text") or "").partition(": ")
+            if end["kind"] == "stop":
+                st["lead_fails"] = 0
+                log("лид закончил ход")
+                continue
+            if error in ACCOUNT_ERRORS or ACCOUNT.search(why):
+                pause(why or error, end["at"])
+            else:
+                st["lead_fails"] = st.get("lead_fails", 0) + 1
+                if st["lead_fails"] >= 3:
+                    st["lead_after"] = int(now) + 3600
+            if end["kind"] == "lost":
+                revoke(p, r["run"])
+                leads.remove(r)
+            LEAD.write_text((CUT if ev else "") + r["text"].removeprefix(CUT) + "\n\n"
+                            + (LEAD.read_text() if LEAD.is_file() else ""))
+            log(f"сессия лида прервана ({end.get('text') or 'пропала'}) — её события получит следующая")
+    DIR.mkdir(parents=True, exist_ok=True)
+    with LEAD.open("a") as f:  # straight to the disk: wake.mjs deletes what it has printed
+        size = f.tell()
+        try:
+            rc = subprocess.run(["node", str(ROOT / ".longhaul/adapters/claude/wake.mjs"), "--wait", ".01"], cwd=ROOT, stdout=f,
+                                stderr=subprocess.DEVNULL, timeout=120, env=dict(os.environ, LONGHAUL_DISPATCHER="1")).returncode
+        except (OSError, subprocess.TimeoutExpired):
+            rc = 0
+        if rc == 3:  # «no events»
+            f.truncate(size)
+    text, model = LEAD.read_text().strip(), p["models"]["lead"]
+    if busy or not text or not may_start() or now < st.get("lead_after", 0) or not routines(st, model) or not author():
+        return
+    h, token = grant(p, "lead", model=model, events=[text])
+    r = {"run": h, "started": int(now), "text": text, "seen": 0, "url": ""}
+    leads.append(r)
+    save(st)
+    LEAD.write_text("")
+    got = fire(p, st, model, token)
+    if got is None:
+        revoke(p, h)
+        leads.remove(r)
+        LEAD.write_text(text + "\n\n")
+        return
+    r.update(got)
+    probing()
+    log(f"лид разбужен: {r['url'] or 'ссылка будет с первым событием'}")
+
+
+def land_asked(p, st, args):
+    """`scripts/land` in the lead's cloud session: the same land here, only with the arguments it may have."""
+    ok, i = bool(args) and all(isinstance(a, str) for a in args) and re.fullmatch(r"\w[\w.-]*", args[0]), 1
+    while ok and i < len(args):
+        value = args[i + 1] if i + 1 < len(args) else ""
+        if args[i] == "--trust-ci":
+            i += 1
+        elif value and not value.startswith("-") and (args[i] == "--no-review" or (
+                args[i] == "--branch" and re.fullmatch(r"[\w./-]+", value))):
+            i += 2
+        else:
+            ok = None
+    if not ok:
+        return notify_lead(f"Диспетчер: land не принял аргументы {json.dumps(args, ensure_ascii=False)[:300]}: можно <id>, "
+                           "--branch, --no-review \"<причина>\", --trust-ci", "land")
+    tid, job = args[0], st["jobs"].get(args[0])
+    if job:
+        log(f"{tid}: лид просит посадить, а задача в работе ({job['role']})")
+        return None if job["role"] == "land" else notify_lead(
+            f"Диспетчер: land {tid} не запущен — задача сейчас у диспетчера ({job['role']}), посадит сам", "land")
+    branch = args[args.index("--branch") + 1] if "--branch" in args else find_branch(tid, meta_of(task(p, tid)))
+    if not branch or not pull(branch=branch):
+        return notify_lead(f"Диспетчер: land {tid} не запущен: " + ("GitHub не ответил — повтори" if branch else
+                           "не нашёл ветку, укажи --branch"), "land")
+    start(p, st, tid, "land", ROOT, args=args[1:])
 
 
 def main(argv):
@@ -507,7 +880,9 @@ def main(argv):
     if argv and argv[0] == "status":
         st = load()
         for tid, j in st["jobs"].items():
-            print(f"{tid}\t{j['role']}\t{(time.time() - j['started']) / 60:.0f} мин\t{j['wt']}")
+            print(f"{tid}\t{j['role']}\t{(time.time() - j['started']) / 60:.0f} мин\t{j.get('url') or j['wt']}")
+        for r in st.get("leads", []):
+            print(f"лид\t{'закончил ход' if r.get('done') else 'работает'}\t{(time.time() - r['started']) / 60:.0f} мин\t{r['url']}")
         if limited():
             until = time.strftime("%d.%m %H:%M", time.localtime(limited()["until"]))
             print(f"лимит: «{limited()['why']}» — новых агентов нет до {until}")
@@ -517,6 +892,10 @@ def main(argv):
     if not p["machine"]:
         print("dispatch: нет machine в machine.toml (longhaul machine --name <имя>)", file=sys.stderr)
         return 2
+    why = cloud_error(p) if "cloud" in p else ""
+    if why:
+        print(f"dispatch: облачный режим ([cloud] в machine.toml): {why}", file=sys.stderr)
+        return 2
     (common_dir() / "longhaul").mkdir(parents=True, exist_ok=True)
     lock = open(common_dir() / "longhaul" / "dispatch.lock", "w")
     try:
@@ -525,13 +904,21 @@ def main(argv):
         print("dispatch: уже запущен в этом репо", file=sys.stderr)
         return 1
     st = load()
-    last = 0.0 if "--once" not in argv else time.time()
+    once = "--once" in argv
+    last = 0.0 if not once else time.time()
+    if not once:
+        st.pop("shut", None)  # a restart: the routines may have been fixed
     log(f"диспетчер {p['machine']}: слотов {p['max_workers']}, verify = {verify_mode(p)}, "
-        f"режим прав {p['dispatch']['permission_mode']}")
+        + (f"облако: задач claude.ai {sum(map(len, ROUTINES.values()))}" if "cloud" in p else
+           f"режим прав {p['dispatch']['permission_mode']}"))
     try:
         while True:
+            if "cloud" in p and refresh() and not once:
+                log("скрипты диспетчера изменились в main — перезапускаюсь")
+                os.execve(sys.executable, [sys.executable, str(Path(__file__).resolve()), *argv],
+                          dict(os.environ, LONGHAUL_ROUTINES=SECRET))
             last = tick(p, st, last)
-            if "--once" in argv:
+            if once:
                 return 0
             time.sleep(int(p["dispatch"].get("interval") or 60))
     except KeyboardInterrupt:
