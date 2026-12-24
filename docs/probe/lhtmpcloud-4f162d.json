@@ -1,0 +1,55 @@
+{
+ "hook_at": 1798111206.8545887,
+ "hook_role": "worker",
+ "id": "lhtmpcloud-4f162d",
+ "label": "p09",
+ "start_at": 1798111212.602753,
+ "boot_at": 1798111203.7727532,
+ "session": "cse_01XSjcueYdGcuyBFNCZQ77vX",
+ "remote": "true",
+ "branch_at_start": "claude/trusting-feynman-xtww9k",
+ "user": "0",
+ "cpus": 4,
+ "python": "3.13.18",
+ "node": "v22.24.0",
+ "gh": "gh version 2.89.0 (2026-03-26)",
+ "npm_ci": {
+  "rc": 0,
+  "s": 3.0,
+  "out": "added 193 packages in 3s"
+ },
+ "repo": "nightloom-dev/lhtmp-cloud",
+ "worker_commits": "0xNaezo | lhtmpcloud-4f162d: median",
+ "tsconfig_changed": false,
+ "guard": "отказ: tsconfig.json (роль worker)\n",
+ "verify": {
+  "rc": 0,
+  "s": 2.3,
+  "out": " deps-allowlist\n    дифф ветки: 29 строк (без lock, фикстур, бинарников)\n  ✓ diff-size\n  ✓ build\n  ✓ lint\n  - arch: пропущено\n  ✓ test\n  - duplicates: пропущено\n  - deadcode: пропущено\n  - secrets: пропущено\n  - e2e: пропущено\nverify: не прогнано: arch, duplicates, deadcode, secrets (gitleaks не установлен — проверит CI), e2e (нет e2e/*.spec.ts), test-count — полный набор идёт в CI\nverify: зелёный"
+ },
+ "gh_rest": {
+  "rc": 0,
+  "s": 0.7,
+  "out": "nightloom-dev/lhtmp-cloud"
+ },
+ "gh_graphql": {
+  "rc": 1,
+  "s": 0.1,
+  "out": " and draft/ready-for-review use the CCR routes on api.github.com: GET /repos/{owner}/{repo}/pulls/{n}/ccr/review_threads, POST /repos/{owner}/{repo}/pulls/{n}/ccr/comments/{comment_id}/resolve (or /unresolve), PUT or DELETE /repos/{owner}/{repo}/pulls/{n}/ccr/auto_merge, POST /repos/{owner}/{repo}/pulls/{n}/ccr/ready_for_review, POST /repos/{owner}/{repo}/pulls/{n}/ccr/convert_to_draft. (HTTP 403)"
+ },
+ "finish_at": 1798111322.6590555,
+ "push": [
+  {
+   "commit": {
+    "rc": 0,
+    "s": 0.1,
+    "out": ""
+   },
+   "push": {
+    "rc": 0,
+    "s": 1.9,
+    "out": "obe/lhtmpcloud-4f162d' set up to track 'origin/probe/lhtmpcloud-4f162d'.\nremote: \nremote: Create a pull request for 'probe/lhtmpcloud-4f162d' on GitHub by visiting:        \nremote:      https://github.com/nightloom-dev/lhtmp-cloud/pull/new/probe/lhtmpcloud-4f162d        \nremote: \nTo https://github.com/nightloom-dev/lhtmp-cloud\n * [new branch]      probe/lhtmpcloud-4f162d -> probe/lhtmpcloud-4f162d"
+   }
+  }
+ ]
+}
