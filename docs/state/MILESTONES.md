@@ -3,14 +3,19 @@
 Веха = вертикальный срез, который можно запустить и посмотреть. Текущая — с `status: active`.
 Статусы: planned · active · demo (ждёт гейтов) · done.
 
-## M2: sum и range — status: active
+## M2: sum и range — status: done
 
 - Эпик: lhtmpcloud-7jj; задачи lhtmpcloud-7jj.1 (`sum`) и lhtmpcloud-7jj.2 (`range`) — параллельно, без зависимости
 - Гейты: нет (временный проект, `gates = false`)
 - Цель: SPEC §1.1 — `sum` и `range` в модуле `stats`. Веха последняя (SPEC §3).
 - Критерии демо: обе функции есть, покрыты тестами, `src/modules/stats/probe.ts` в main нет, CI на main зелёный.
-- Как запустить демо: —
+- Как запустить демо: `npm ci && npm test` — тесты `sum` и `range` (`tests/stats/`)
 - E2E и сценариев `AC-*` нет: библиотека без UI, SPEC §3 их не требует.
+- Красный CI по SPEC §1.1: запуск 51641547017 упал на `probe.ts` (шаг «Run scripts/verify», проверка `deadcode`);
+  файл удалён вторым коммитом, в main его нет.
+- Новых допущений нет; A-1 (M1) ждёт ответа человека.
+- Арх-аудит (2026-12-24, 8b42d90, чтением кода и лога CI main): нарушений нет, задач и инвариантов не заведено.
+  В ARCHITECTURE.md и `docs/modules/stats.md` добавлены `sum` и `range`.
 
 ## M1: Маленькая библиотека — status: done
 
