@@ -87,14 +87,19 @@ UNSENT = re.compile(r"dial tcp|TLS handshake timeout|Could not resolve host|Fail
 
 def run(cmd, cwd=ROOT, env=None, timeout=None):
     """Run a command (list or shell string); return (returncode, combined output). git and gh without a connection are
-    repeated twice (1 s, 3 s)."""
+    repeated twice (1 s, 3 s). A fetch or push may connect and then hear nothing (git has no limit for that): with a
+    timeout of a minute or more it gets a quarter, a quarter and a half of it. Both are safe to repeat."""
+    again = cmd[0] == "git" and {"fetch", "push"} & set(cmd[1:4]) and (timeout or 0) >= 60
     for pause in (1, 3, 0):
+        limit = timeout / (4 if pause else 2) if again else timeout
         try:
-            r = subprocess.run(cmd, cwd=cwd, env=env, shell=isinstance(cmd, str), timeout=timeout,
+            r = subprocess.run(cmd, cwd=cwd, env=env, shell=isinstance(cmd, str), timeout=limit,
                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace")
         except FileNotFoundError as e:
             return 127, str(e)
         except subprocess.TimeoutExpired:
+            if again and pause:
+                continue
             return 124, f"timeout after {timeout}s: {cmd}"
         if r.returncode == 0 or not pause or cmd[0] not in ("git", "gh") or not UNSENT.search(r.stdout):
             return r.returncode, r.stdout
