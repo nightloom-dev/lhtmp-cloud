@@ -21,7 +21,7 @@ if os.environ.get("LONGHAUL_HOOK_LOG"):
     with open(os.environ["LONGHAUL_HOOK_LOG"], "a") as f:
         f.write(json.dumps(data, ensure_ascii=False) + "\n")
 inp = data.get("tool_input") or {}
-role = data.get("agent_type") or ""
+role = data.get("agent_type") or os.environ.get("LONGHAUL_ROLE") or ""
 if not role and not os.environ.get("LONGHAUL_ROLE"):  # the lead acts: the board shows how long ago (wake.mjs)
     try:
         (ROOT / ".longhaul" / "tmp").mkdir(parents=True, exist_ok=True)
@@ -150,6 +150,8 @@ if under(rel, HUMAN_ONLY):
     sys.exit(2)
 scratch = own and rel.startswith(".longhaul/tmp/")  # the worker's own temporary files, gitignored
 if role in ("worker", "reviewer") and worker_may_not_write(rel) and not scratch:
+    with open(ROOT / ".longhaul" / "tmp" / "probe-guard.log", "a") as f:
+        f.write(f"отказ: {rel} (роль {role})\n")
     print(f"Longhaul: {rel} — защищённый путь, воркеру только чтение. Нужна правка — задача decision для лида.",
           file=sys.stderr)
     sys.exit(2)
