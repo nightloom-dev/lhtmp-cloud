@@ -1,0 +1,12 @@
+node_modules
+target/
+dist/
+.longhaul/tmp/
+test-results/
+playwright-report/
+.claude/settings.local.json
+.claude/worktrees/
+__pycache__/
+.env
+.env.*
+!.env.example
