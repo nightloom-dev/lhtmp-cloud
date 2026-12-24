@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Проба: воркер Longhaul в облачной сессии Claude Code. Временный проект.
 
-  probe/probe.py start    ветка probe/<id> от main, замер npm ci
+  probe/probe.py start [метка]  ветка probe/<id> от main, замер npm ci
   probe/probe.py finish   docs/probe/<id>.json + коммит + push --force-with-lease
   probe/probe.py hook     SessionStart: отметка времени и окружения
   probe/probe.py stop     Stop: ветка lead/stop-<id> — доказательство, что хук конца сессии сработал
@@ -40,13 +40,17 @@ def save(**kw):
 
 
 def hook():
+    # Автор коммитов — человек, а не «Claude»: в облаке git по умолчанию подписан Claude.
+    if os.environ.get("CLAUDE_CODE_REMOTE"):
+        sh("git", "config", "user.name", "0xNaezo")
+        sh("git", "config", "user.email", "204902909+0xNaezo@users.noreply.github.com")
     save(hook_at=time.time(), hook_role=os.environ.get("LONGHAUL_ROLE", ""))
 
 
 def start():
     pid = "lhtmpcloud-" + secrets.token_hex(3)
     up = float(Path("/proc/uptime").read_text().split()[0])
-    save(id=pid, start_at=time.time(), boot_at=time.time() - up, session=os.environ.get("CLAUDE_CODE_REMOTE_SESSION_ID", ""),
+    save(id=pid, label=" ".join(sys.argv[2:])[:80], start_at=time.time(), boot_at=time.time() - up, session=os.environ.get("CLAUDE_CODE_REMOTE_SESSION_ID", ""),
          remote=os.environ.get("CLAUDE_CODE_REMOTE", ""), branch_at_start=sh("git", "branch", "--show-current")["out"],
          user=os.environ.get("USER") or str(os.getuid()), cpus=os.cpu_count(), python=platform.python_version(),
          node=sh("node", "-v")["out"], gh=sh("gh", "--version")["out"].split("\n")[0])
@@ -62,6 +66,7 @@ def start():
 
 def finish():
     d = load()
+    time.sleep(90)  # запуски должны пересечься: сессия сама длится около минуты
     repo = "/".join(sh("git", "remote", "get-url", "origin")["out"].removesuffix(".git").split("/")[-2:])
     worker = sh("git", "log", "origin/main..HEAD", "--format=%an | %B")["out"]
     d.update(repo=repo, worker_commits=worker,
