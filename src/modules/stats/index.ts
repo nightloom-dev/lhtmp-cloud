@@ -24,3 +24,9 @@ export function mode(values: readonly number[]): number | null {
 export function sum(values: readonly number[]): number {
   return values.reduce((total, value) => total + value, 0);
 }
+
+export function range(values: readonly number[]): number | null {
+  if (values.length === 0) return null;
+  const sorted = values.toSorted((a, b) => a - b);
+  return sorted[sorted.length - 1]! - sorted[0]!;
+}
