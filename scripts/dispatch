@@ -486,8 +486,10 @@ def fill(p, st):
         bd_run(p, ["update", t["id"], "--set-metadata", f"branch={branch}"], tries=1)
         start(p, st, t["id"], "worker", wt)
         free -= 1
-    if not st["jobs"] and not ready and not [i for i in mine if i.get("issue_type") not in ("epic", "gate", "message")]:
-        tell(st, f"idle:{time.strftime('%Y-%m-%d')}", "очередь пуста — нужен план следующей вехи (plan-milestone)")
+    if st["jobs"] or ready or [i for i in mine if i.get("issue_type") not in ("epic", "gate", "message")]:
+        st["told"].pop("idle", None)  # each time the queue runs out, not once a day: the lead may add a task and wait for it
+    else:
+        tell(st, "idle", "очередь пуста — закрой веху, если она готова, и спланируй следующую (plan-milestone)")
 
 
 def tick(p, st, last_status):
