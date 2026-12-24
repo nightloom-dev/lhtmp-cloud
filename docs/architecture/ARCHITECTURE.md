@@ -13,7 +13,7 @@ devDependencies: vitest, eslint, dependency-cruiser, jscpd, knip, Playwright (AD
 
 | Модуль | Назначение | Владелец | Док |
 | --- | --- | --- | --- |
-| `stats` | статистика над массивами чисел: `median`, `mode` | naezo | `docs/modules/stats.md` |
+| `stats` | статистика над массивами чисел: `median`, `mode`, `sum`, `range` | naezo | `docs/modules/stats.md` |
 | `text` | функции над строками: `slugify` | naezo | `docs/modules/text.md` |
 
 ## Границы и контракты
