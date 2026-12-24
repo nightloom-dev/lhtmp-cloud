@@ -1,12 +1,16 @@
 """Shared helpers for scripts/hydrate, scripts/verify and Longhaul hooks. Stdlib only, Python 3.11+."""
 import fcntl
+import functools
+import http.client
 import json
 import os
 import re
 import signal
 import subprocess
+import sys
 import time
 import tomllib
+import urllib.error
 import urllib.request
 from pathlib import Path
 
@@ -45,9 +49,24 @@ CONTRACTS = ["docs/architecture/contracts/"]  # + [process] contracts of the pro
 WORKER_BRANCH = re.compile(r"^(?!lead/|human/)([A-Za-z0-9_.-]+)/([A-Za-z0-9_-]+-[a-z0-9]{3,}(?:\.\d+)*)$")
 
 
+def cloud_run():
+    """The run this cloud session was started for (`scripts/cloud start` wrote it: gate, token, role, task, machine …);
+    {} on a machine and before the start."""
+    if os.environ.get("CLAUDE_CODE_REMOTE") != "true":
+        return {}
+    try:
+        return json.loads((ROOT / ".longhaul" / "tmp" / "run.json").read_text())
+    except (OSError, ValueError):
+        return {}
+
+
 def load_profile():
-    """Machine profile: ~/.config/longhaul/machine.toml over defaults; LONGHAUL_MACHINE env wins."""
+    """Machine profile: ~/.config/longhaul/machine.toml over defaults; LONGHAUL_MACHINE env wins. In a cloud session —
+    the machine of the run; the board and the wake-channel are the dispatcher's."""
     p = json.loads(json.dumps(PROFILE_DEFAULTS))
+    r = cloud_run()
+    if r:
+        return dict(p, machine=r["machine"], verify="ci", board_url="", wake=False, _path="run.json")
     path = Path(os.environ.get("LONGHAUL_MACHINE_CONFIG", "~/.config/longhaul/machine.toml")).expanduser()
     if path.is_file():
         with path.open("rb") as f:
@@ -98,25 +117,81 @@ def bd_env(profile):
 # Network hiccups between a machine and the Dolt server: worth a retry, not a failure.
 TRANSIENT = re.compile(r"circuit breaker|connection refused|connection reset|broken pipe|i/o timeout|"
                        r"bad connection|invalid connection|unexpected EOF|timeout|no route to host|"
-                       r"server has gone away|lost connection", re.I)
+                       r"server has gone away|lost connection|gate unavailable", re.I)
+REVOKED = "запуск отозван или просрочен: остановись, больше ничего не пиши и не пушь"
+
+
+def gate(r, path, body=None, timeout=75):
+    """A request of the cloud run `r` to its gate (docs/CLOUD.md of Longhaul): (HTTP code, text); code 0 — no answer."""
+    req = urllib.request.Request(f"{r['gate']}/{path}", None if body is None else json.dumps(body).encode(),
+                                 {"Authorization": f"Bearer {r['token']}", "Content-Type": "application/json",
+                                  "User-Agent": "longhaul"})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return resp.status, resp.read().decode(errors="replace")
+    except urllib.error.HTTPError as e:
+        return e.code, e.read().decode(errors="replace")
+    except (OSError, http.client.HTTPException) as e:
+        return 0, str(e)
+
+
+@functools.lru_cache(1)
+def piped():
+    """The text on stdin, read once: a retry sends it again, not an empty one."""
+    return sys.stdin.read()
+
+
+def gate_bd(r, args):
+    """bd on the VPS through the gate: (rc, stdout, stderr), as the binary would answer."""
+    code, text = gate(r, "bd", {"args": args, "stdin": piped() if any(
+        a in ("-", "--stdin") or a.endswith("=-") for a in args) else ""})
+    try:
+        data = json.loads(text)
+    except ValueError:
+        data = {}
+    if code == 200 and "rc" in data:
+        return data["rc"], data.get("out") or "", data.get("err") or ""
+    if code == 401:
+        return 1, "", f"bd: {REVOKED}\n"
+    if code == 0 or code >= 500:
+        return 1, "", f"bd: gate unavailable ({code or text})\n"
+    return 1, "", f"bd: отказ шлюза ({code}): {data.get('error') or text[:300]}\n"
+
+
+def bd_call(profile, args, timeout=30, tries=1, cwd=ROOT):
+    """Every bd call goes here: the binary on a machine, the gate in a cloud session. Transient network errors are
+    retried (2s, 6s). Returns (rc, stdout, stderr)."""
+    r = cloud_run()
+    for n in range(tries):
+        if r:
+            rc, out, err = gate_bd(r, args)
+        else:
+            try:
+                p = subprocess.run(["bd", *args], cwd=cwd, env=bd_env(profile), timeout=timeout, capture_output=True,
+                                   text=True, errors="replace")
+                rc, out, err = p.returncode, p.stdout, p.stderr
+            except FileNotFoundError as e:
+                rc, out, err = 127, "", f"{e}\n"
+            except subprocess.TimeoutExpired:
+                rc, out, err = 124, "", f"timeout after {timeout}s: bd {' '.join(args)[:200]}\n"
+        if rc == 0 or not TRANSIENT.search(out + err) or n == tries - 1:
+            break
+        time.sleep(2 * 3 ** n)
+    return rc, out, err
 
 
 def bd_run(profile, args, timeout=30, tries=3):
-    """Run `bd <args>`; retry transient network errors (2s, 6s). Returns (rc, output)."""
-    rc, out = 1, ""
-    for n in range(tries):
-        rc, out = run(["bd", *args], env=bd_env(profile), timeout=timeout)
-        if rc == 0 or not TRANSIENT.search(out) or n == tries - 1:
-            return rc, out
-        time.sleep(2 * 3 ** n)
-    return rc, out
+    """`bd_call` with one output: (rc, text) — what matters comes last (the answer, or why it failed)."""
+    rc, out, err = bd_call(profile, args, timeout, tries)
+    return rc, out + err if rc else err + out
 
 
 def bd_json(profile, *args, timeout=30):
     """Run `bd <args> --json` (with retries); return (data, error_text)."""
-    rc, out = bd_run(profile, [*args, "--json"], timeout=timeout)
+    rc, out, err = bd_call(profile, [*args, "--json"], timeout, 3)
     if rc != 0:
-        return None, out.strip().splitlines()[-1] if out.strip() else f"bd exit {rc}"
+        out = (out + err).strip()
+        return None, out.splitlines()[-1] if out else f"bd exit {rc}"
     try:
         start = min([i for i in (out.find("["), out.find("{")) if i >= 0], default=0)
         return json.loads(out[start:]), None
@@ -126,6 +201,8 @@ def bd_json(profile, *args, timeout=30):
 
 def project_db():
     """The project's Dolt database (.beads/metadata.json); "" if bd is not set up here."""
+    if cloud_run():
+        return cloud_run()["project"]
     try:
         return json.loads((ROOT / ".beads" / "metadata.json").read_text()).get("dolt_database") or ""
     except (OSError, ValueError):
@@ -149,6 +226,14 @@ def common_dir():
     """Git dir shared by all worktrees of the repo (evidence and locks live there)."""
     d = git("rev-parse", "--path-format=absolute", "--git-common-dir")
     return Path(d) if d else ROOT / ".git"
+
+
+def worktree_of(branch):
+    """Path of the worktree that has `branch` checked out, or None."""
+    for block in git("worktree", "list", "--porcelain").split("\n\n"):
+        if f"branch refs/heads/{branch}" in block.splitlines():  # a whole line: api/x-1 is not api/x-11
+            return block.splitlines()[0][len("worktree "):]
+    return None
 
 
 def dispatcher_running():
@@ -413,6 +498,22 @@ def ci_state(sha, wait=0):
         return "not-started", (f"{bad[0]['workflowName']}: job без шагов — Actions не стартуют (биллинг или настройки). "
                                "Переключись на `verify = \"local\"` (machine.toml или [process] в .longhaul/verify.toml)")
     return "fail", "; ".join(f"{r['workflowName']}: {r.get('conclusion')} {r.get('url', '')}" for r in bad)
+
+
+def pulls(query, limit=100):
+    """PRs of the repo (REST objects), the last updated first; None if gh failed. Not `gh pr list`: it is GraphQL, and
+    GitHub's proxy of cloud sessions refuses GraphQL."""
+    out = []
+    for page in range(1, limit // 100 + 1):
+        rc, js = run(["gh", "api", f"repos/{{owner}}/{{repo}}/pulls?{query}&sort=updated&direction=desc&per_page=100"
+                      f"&page={page}"], timeout=60)
+        if rc != 0 or not js.strip().startswith("["):
+            return None
+        got = json.loads(js)
+        out += got
+        if len(got) < 100:
+            break
+    return out
 
 
 # ---------- events for the lead ----------

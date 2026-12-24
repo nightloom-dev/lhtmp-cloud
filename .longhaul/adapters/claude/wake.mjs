@@ -96,8 +96,11 @@ export function diff(prev, snap, machine) {
     }
   }
   const ready = new Set(snap.ready.map((t) => t.id));
+  // asked by the cloud dispatcher: what it takes itself is not worth a session of the lead
+  const its = (t) => process.env.LONGHAUL_DISPATCHER === '1' && String((t.metadata || {}).dispatch) !== '0'
+    && t.issue_type !== 'decision' && (t.labels || []).some((l) => l.startsWith('module:'));
   for (const t of snap.ready) {
-    if ((prev.blocked || []).includes(t.id)) {
+    if ((prev.blocked || []).includes(t.id) && !its(t)) {
       emit('ready', t.id, `Задача ${t.id} «${t.title}» стала ready — блокер закрыт. Возьми через take-task.`);
     }
   }

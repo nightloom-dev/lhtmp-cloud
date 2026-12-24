@@ -5,23 +5,26 @@ Bash: workers and reviewers run nothing in the background (it outlives them and 
 nobody removes Docker resources of other projects on a shared machine; with verify = "ci" nobody runs the heavy
 ([heavy] of .longhaul/verify.toml: Playwright, `scripts/verify --local`) outside CI — it goes to CI.
 What counts is what a command runs: quoted text and the arguments of read-only commands do not.
-A worker writes only inside its own worktree (of `.longhaul/` — only `.longhaul/tmp/`)."""
+A worker writes only inside its own worktree (of `.longhaul/` — only `.longhaul/tmp/`).
+In a cloud session the role is the run's, and a sign of life goes to the gate; a revoked run may do nothing more."""
 import json
 import os
 import re
 import sys
+import time
 from pathlib import Path
 
 ROOT = Path(os.environ.get("CLAUDE_PROJECT_DIR", Path(__file__).resolve().parents[4]))
 sys.path.insert(0, str(ROOT / "scripts"))
-from lhlib import HUMAN_ONLY, project_conf, under, verify_mode, worker_may_not_write  # noqa: E402
+from lhlib import HUMAN_ONLY, REVOKED, cloud_run, gate, project_conf, under, verify_mode, worker_may_not_write  # noqa: E402
 
 data = json.load(sys.stdin)
 if os.environ.get("LONGHAUL_HOOK_LOG"):
     with open(os.environ["LONGHAUL_HOOK_LOG"], "a") as f:
         f.write(json.dumps(data, ensure_ascii=False) + "\n")
 inp = data.get("tool_input") or {}
-role = data.get("agent_type") or os.environ.get("LONGHAUL_ROLE") or ""
+cloud = cloud_run()
+role = data.get("agent_type") or ("" if os.environ.get("LONGHAUL_ROLE") else cloud.get("role", ""))
 if not role and not os.environ.get("LONGHAUL_ROLE"):  # the lead acts: the board shows how long ago (wake.mjs)
     try:
         (ROOT / ".longhaul" / "tmp").mkdir(parents=True, exist_ok=True)
@@ -34,6 +37,13 @@ def deny(msg):
     print(f"Longhaul: {msg}", file=sys.stderr)
     sys.exit(2)
 
+
+if cloud:  # once in 2 minutes; the network does not hold the work, a refused pass does
+    beat = ROOT / ".longhaul" / "tmp" / "beat"
+    if not beat.exists() or time.time() - beat.stat().st_mtime > 120:
+        if gate(cloud, "event", {"kind": "beat"}, timeout=3)[0] == 401:
+            deny(REVOKED)
+        beat.touch()
 
 READ = (r"\s*(?:rtk\s+(?:proxy\s+)?)?(?:cat|head|tail|wc|ls|rg|grep|egrep|fgrep|find|tree|diff|cmp|stat|file|nl|uniq|cut|tr|jq|"
         r"read|sed\s+-n\s+[\d,$+;p]+(?!.*\s-)|git(?:\s+-C\s+\S+|\s+--no-pager)*\s+"
@@ -139,6 +149,8 @@ try:
     rel = p.resolve().relative_to(repo.resolve()).as_posix()
 except ValueError:
     sys.exit(0)
+if cloud and role == "reviewer":  # on a machine the agent has no Write at all; a cloud session has every tool
+    deny("ревьюер ничего не правит: вердикт и замечания — `scripts/hydrate verdict`.")
 own = None
 if role == "worker" and data.get("cwd"):
     cwd = Path(data["cwd"]).resolve()
@@ -150,8 +162,6 @@ if under(rel, HUMAN_ONLY):
     sys.exit(2)
 scratch = own and rel.startswith(".longhaul/tmp/")  # the worker's own temporary files, gitignored
 if role in ("worker", "reviewer") and worker_may_not_write(rel) and not scratch:
-    with open(ROOT / ".longhaul" / "tmp" / "probe-guard.log", "a") as f:
-        f.write(f"отказ: {rel} (роль {role})\n")
     print(f"Longhaul: {rel} — защищённый путь, воркеру только чтение. Нужна правка — задача decision для лида.",
           file=sys.stderr)
     sys.exit(2)

@@ -1,1 +1,8 @@
-{ "mcpServers": {} }
+{
+  "mcpServers": {
+    "longhaul-wake": {
+      "command": "node",
+      "args": [".longhaul/adapters/claude/wake.mjs"]
+    }
+  }
+}
