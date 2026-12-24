@@ -34,7 +34,6 @@ import re
 import secrets
 import shutil
 import signal
-import socket
 import subprocess
 import sys
 import time
@@ -713,6 +712,20 @@ def routines(st, model):
     return sorted((r for r in mine if r["id"] not in shut and used[r["id"]] < FIRES), key=lambda r: used[r["id"]])
 
 
+def post(req):
+    """The body of the answer. A connection that was not made (URLError: nothing was sent) is tried three times."""
+    for pause in (1, 3, 0):
+        try:
+            with urllib.request.urlopen(req, timeout=30) as resp:
+                return resp.read()
+        except urllib.error.HTTPError:
+            raise
+        except urllib.error.URLError:
+            if not pause:
+                raise
+            time.sleep(pause)
+
+
 def fire(p, st, model, token):
     """Start a session: {"session", "url", "model"}; {} — the answer is lost, the session may have started (wait for its `start`);
     None — no routine took the run."""
@@ -723,8 +736,7 @@ def fire(p, st, model, token):
             "User-Agent": "longhaul"})
         code, why, after = 0, "", ""
         try:
-            with urllib.request.urlopen(req, timeout=60) as resp:
-                a = json.loads(resp.read())
+            a = json.loads(post(req))
             st["fires"].append([int(time.time()), r["id"]])
             runs_on = next(m for m, rs in ROUTINES.items() if r in rs)
             if runs_on not in model:
@@ -740,8 +752,8 @@ def fire(p, st, model, token):
                 pass
         except (OSError, http.client.HTTPException, ValueError) as e:
             why = str(e)
-            if isinstance(getattr(e, "reason", e), (ConnectionRefusedError, socket.gaierror)):
-                code = 503  # nothing was sent
+            if isinstance(e, urllib.error.URLError):
+                code = 503  # nothing was sent: the next pass may try again
         why = why.strip()[:200]
         if code in (0, 500, 502, 504):
             st["fires"].append([int(time.time()), r["id"]])

@@ -81,16 +81,24 @@ def load_profile():
     return p
 
 
+# git and gh had no connection, so nothing was sent: even a push or a merge may be repeated.
+UNSENT = re.compile(r"dial tcp|TLS handshake timeout|Could not resolve host|Failed to connect to|Couldn't connect to server")
+
+
 def run(cmd, cwd=ROOT, env=None, timeout=None):
-    """Run a command (list or shell string); return (returncode, combined output)."""
-    try:
-        r = subprocess.run(cmd, cwd=cwd, env=env, shell=isinstance(cmd, str), timeout=timeout,
-                           stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace")
-        return r.returncode, r.stdout
-    except FileNotFoundError as e:
-        return 127, str(e)
-    except subprocess.TimeoutExpired:
-        return 124, f"timeout after {timeout}s: {cmd}"
+    """Run a command (list or shell string); return (returncode, combined output). git and gh without a connection are
+    repeated twice (1 s, 3 s)."""
+    for pause in (1, 3, 0):
+        try:
+            r = subprocess.run(cmd, cwd=cwd, env=env, shell=isinstance(cmd, str), timeout=timeout,
+                               stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace")
+        except FileNotFoundError as e:
+            return 127, str(e)
+        except subprocess.TimeoutExpired:
+            return 124, f"timeout after {timeout}s: {cmd}"
+        if r.returncode == 0 or not pause or cmd[0] not in ("git", "gh") or not UNSENT.search(r.stdout):
+            return r.returncode, r.stdout
+        time.sleep(pause)
 
 
 def git(*args):
