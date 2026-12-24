@@ -1,0 +1,10 @@
+{
+  "database": "dolt",
+  "backend": "dolt",
+  "dolt_mode": "server",
+  "dolt_server_host": "longhaul-vps",
+  "dolt_server_port": 3306,
+  "dolt_server_user": "naezo",
+  "dolt_database": "lhtmpcloud",
+  "project_id": "354b9e19-4e8f-4d1d-a49b-b205090ebc8d"
+}

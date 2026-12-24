@@ -11,6 +11,9 @@
 - Skills: `plan-milestone`, `take-task`, `write-adr`, `review`.
 - Диспетчер `scripts/dispatch` (фоном, Bash `run_in_background`) ведёт цикл задач: воркер и ревьюер —
   headless `claude -p --agent worker|reviewer` в worktree задачи; лида будит событием только по делу.
+- Облачная сессия (`CLAUDE_CODE_REMOTE=true`): роль, пакет и правила печатает `scripts/cloud start` — верь им, а не
+  строкам про лида, фоновый диспетчер и `hydrate wait`: они про машину. Чем кончился ход, диспетчеру сообщают хуки
+  `Stop` и `StopFailure`; воркера с незапушенным `Stop` один раз вернёт к работе.
 - Окно автокомпакта — 200K (`autoCompactWindow` в `.claude/settings.json`), сжатие — около 167K: контекст лида не
   раздувается.
 - Пробуждение простаивающего лида: в CLI —
